@@ -1,20 +1,21 @@
 
-import yt_dlp
-import os
-import sys as _sys
-if hasattr(_sys.stdout, 'reconfigure'):
-    _sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-if hasattr(_sys.stderr, 'reconfigure'):
-    _sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
-import requests
-import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+if hasattr(sys.stderr, 'reconfigure'):
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
+import requests
+import yt_dlp
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, USLT, SYLT, Encoding
 
@@ -26,7 +27,26 @@ if not shutil.which("ffmpeg"):
     sys.exit(1)
 else:
     v = subprocess.check_output(["ffmpeg", "-version"], stderr=subprocess.STDOUT).decode().splitlines()[0]
-    print(f"✅ ffmpeg trovato: {v}\n")
+    print(f"✅ ffmpeg trovato: {v}")
+
+# Rileva runtime JavaScript disponibili (richiesti dalle versioni recenti di yt-dlp per YouTube)
+JS_RUNTIMES = {}
+if shutil.which("deno"):
+    JS_RUNTIMES["deno"] = {}
+if shutil.which("node"):
+    JS_RUNTIMES["node"] = {}
+
+print(f"ℹ️  yt-dlp versione: {yt_dlp.version.__version__}")
+if JS_RUNTIMES:
+    print(f"✅ Runtime JS attivi per yt-dlp: {', '.join(JS_RUNTIMES.keys())}")
+else:
+    print("⚠️  Nessun runtime JS (deno/node) trovato: alcuni video YouTube potrebbero fallire.")
+
+COOKIES_FILE = "cookies.txt"
+if os.path.exists(COOKIES_FILE):
+    print(f"🍪 File cookies trovato: {COOKIES_FILE}\n")
+else:
+    print()
 
 # Cartella di output
 OUTPUT_DIR = "canzoni"
@@ -274,23 +294,49 @@ def incorpora_testo(mp3_path, synced_lyrics, plain_lyrics, logs):
 
 
 # Errori non fatali che portano a provare il prossimo client
-ERRORI_RETRY = ("403", "Forbidden", "format is not available", "Requested format")
+ERRORI_RETRY = (
+    "403",
+    "Forbidden",
+    "format is not available",
+    "Requested format",
+    "Please sign in",
+    "Sign in to confirm",
+    "not a bot",
+)
 
-# Lista di client da provare in ordine (android è attualmente il più affidabile)
+# None usa i client predefiniti di yt-dlp (più aggiornati), seguiti dai fallback singoli
 CLIENT_FALLBACK_LIST = [
-    ["android"],
+    None,
+    ["tv"],
+    ["web_safari"],
     ["android_vr"],
-    ["web_creator"],
     ["mweb"],
-    ["tv_embedded"],
-    ["ios"],
+    ["android"],
     ["web"],
 ]
+
+
+class _YdlLogger:
+    """Cattura log di yt-dlp per evitare spam su stderr durante i tentativi di fallback."""
+
+    def __init__(self):
+        self.warnings = []
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        self.warnings.append(msg)
+
+    def error(self, msg):
+        self.errors.append(msg)
+
 
 # Opzioni base yt-dlp
 ydl_opts_base = {
     "quiet": True,
-    "no_warnings": True,
+    "no_warnings": False,
     # ba/b permette il fallback al flusso combinato (audio+video) se l'audio-only è nascosto da YouTube
     "format": "ba/b",
     "postprocessors": [
@@ -299,35 +345,77 @@ ydl_opts_base = {
     ],
     "postprocessor_args": ["-ar", "44100"],
     "prefer_ffmpeg": True,
-    # Client android come primario
-    "extractor_args": {"youtube": {"player_client": ["android"]}},
     "retries": 3,
     "fragment_retries": 3,
     "sleep_interval": 1,
     "max_sleep_interval": 5,
 }
+if JS_RUNTIMES:
+    ydl_opts_base["js_runtimes"] = JS_RUNTIMES
+    ydl_opts_base["remote_components"] = {"ejs:github"}
+if os.path.exists(COOKIES_FILE):
+    ydl_opts_base["cookiefile"] = COOKIES_FILE
 
 
-def _prova_download(url, ydl_opts_canzone, logs):
+def _build_ydl_opts(base_opts, client, logger):
+    opts = {**base_opts, "logger": logger}
+    if client is not None:
+        opts["extractor_args"] = {"youtube": {"player_client": client}}
+    return opts
+
+
+def _is_retryable_error(err):
+    err_lower = err.lower()
+    return any(r.lower() in err_lower for r in ERRORI_RETRY)
+
+
+def _prova_download(url, ydl_opts_canzone, logs, preferred_client=None):
     """
     Prova il download con diversi client YouTube in sequenza.
     Ritorna True se il download riesce, False altrimenti.
     """
-    import time
-    for client in CLIENT_FALLBACK_LIST:
-        opts = {**ydl_opts_canzone, "extractor_args": {"youtube": {"player_client": client}}}
+    clients = list(CLIENT_FALLBACK_LIST)
+    if preferred_client in clients:
+        clients.remove(preferred_client)
+        clients.insert(0, preferred_client)
+
+    ultimo_errore = ""
+    ultimi_warning = []
+    richiede_auth = False
+
+    for client in clients:
+        logger = _YdlLogger()
+        opts = _build_ydl_opts(ydl_opts_canzone, client, logger)
+        client_nome = client[0] if client else "default"
         try:
             with yt_dlp.YoutubeDL(opts) as ydl_dl:
                 ydl_dl.download([url])
             return True
         except Exception as e:
             err = str(e)
-            if any(r in err for r in ERRORI_RETRY):
-                logs.append(f"  ⚠️  Client {client[0]} bloccato ({err[:60].strip()}), provo il prossimo...")
+            if _is_retryable_error(err):
+                ultimo_errore = err
+                ultimi_warning = logger.warnings
+                if any(k in err.lower() for k in ("sign in", "not a bot", "cookies")):
+                    richiede_auth = True
+                logs.append(f"  ⚠️  Client {client_nome} fallito ({err[:70].strip()}), provo il prossimo...")
                 time.sleep(2)  # piccola pausa prima del prossimo tentativo
                 continue
             else:
                 raise  # errore diverso: lo rilancia
+
+    logs.append(f"  ❌ Tutti i client YouTube hanno fallito. Ultimo errore: {ultimo_errore}")
+    for w in ultimi_warning:
+        if any(k in w.lower() for k in ("ejs", "javascript", "runtime", "n challenge", "po token")):
+            logs.append(f"  ⚠️  Avviso yt-dlp: {w}")
+    if richiede_auth and not os.path.exists(COOKIES_FILE):
+        logs.append(
+            "  💡 YouTube richiede autenticazione (cookies.txt non trovato). "
+            "Esporta i cookies di YouTube in 'cookies.txt' nella cartella dello script "
+            "e aggiorna yt-dlp con: pip install -U \"yt-dlp[default]\""
+        )
+    else:
+        logs.append("  💡 Prova ad aggiornare yt-dlp con: pip install -U \"yt-dlp[default]\"")
     return False
 
 
@@ -339,17 +427,20 @@ def scarica_canzone(info_canzone):
     try:
         # Prova ogni client in ordine per la ricerca
         entry = None
+        client_trovato = None
         for client in CLIENT_FALLBACK_LIST:
-            opts_search = {**ydl_opts_base, "extractor_args": {"youtube": {"player_client": client}}}
+            logger = _YdlLogger()
+            opts_search = _build_ydl_opts(ydl_opts_base, client, logger)
             try:
                 with yt_dlp.YoutubeDL(opts_search) as ydl:
                     info = ydl.extract_info(f"ytsearch1:{canzone}", download=False)
                     entries = info.get("entries") or []
                     if entries:
                         entry = entries[0]
+                        client_trovato = client
                         break
             except Exception as e:
-                if any(r in str(e) for r in ERRORI_RETRY):
+                if _is_retryable_error(str(e)):
                     continue
                 raise
 
@@ -378,9 +469,8 @@ def scarica_canzone(info_canzone):
         # Download con fallback automatico tra i client
         logs.append("  📥 Download e conversione in corso...")
         ydl_opts_canzone = {**ydl_opts_base, "outtmpl": f"{OUTPUT_DIR}/{nome_file_safe}.%(ext)s"}
-        ok = _prova_download(entry["webpage_url"], ydl_opts_canzone, logs)
+        ok = _prova_download(entry["webpage_url"], ydl_opts_canzone, logs, preferred_client=client_trovato)
         if not ok:
-            logs.append("  ❌ Tutti i client YouTube hanno restituito 403. Canzone saltata.")
             safe_print("\n".join(logs) + "\n")
             return
 
